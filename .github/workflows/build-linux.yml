@@ -1,0 +1,141 @@
+name: Build Linux Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      rebuild_docker:
+        description: 'Force rebuild centos_env Docker image'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  docker-env:
+    name: Prepare centos_env image
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Compute image tag
+        id: meta
+        run: |
+          REPO_LC=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          HASH=$(find Telegram/build/docker/centos_env -type f | sort | xargs sha256sum | sha256sum | cut -c1-12)
+          echo "image_tag=ghcr.io/${REPO_LC}/centos_env:${HASH}" >> "$GITHUB_OUTPUT"
+          echo "latest_tag=ghcr.io/${REPO_LC}/centos_env:latest" >> "$GITHUB_OUTPUT"
+          echo "Image tag: ghcr.io/${REPO_LC}/centos_env:${HASH}"
+
+      - name: Login to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Check if image already exists
+        id: check
+        run: |
+          if [ "${{ inputs.rebuild_docker }}" != "true" ] && docker manifest inspect "${{ steps.meta.outputs.image_tag }}" > /dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Image already exists in GHCR, skipping build."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Image not found (or forced rebuild), building from Dockerfile."
+          fi
+
+      - name: Free up disk space
+        if: steps.check.outputs.exists != 'true'
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6
+        with:
+          tool-cache: true
+
+      - name: Install jinja2
+        if: steps.check.outputs.exists != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-jinja2
+
+      - name: Build and push centos_env image
+        if: steps.check.outputs.exists != 'true'
+        run: |
+          cd Telegram/build/docker/centos_env
+          DEBUG= LTO= /usr/bin/python3 gen_dockerfile.py | DOCKER_BUILDKIT=1 docker build \
+            -t "${{ steps.meta.outputs.image_tag }}" \
+            -t "${{ steps.meta.outputs.latest_tag }}" \
+            -
+          docker push "${{ steps.meta.outputs.image_tag }}"
+          docker push "${{ steps.meta.outputs.latest_tag }}"
+
+  build-linux:
+    name: Build AyuGram Release (Linux x64)
+    needs: docker-env
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Free up disk space
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6
+        with:
+          tool-cache: true
+
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Login to GHCR and pull image
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker pull "${{ needs.docker-env.outputs.image_tag }}"
+
+      - name: Build AyuGram (Release)
+        run: |
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -v "$PWD:/usr/src/tdesktop" \
+            -e CONFIG=Release \
+            "${{ needs.docker-env.outputs.image_tag }}" \
+            /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh \
+            -D CMAKE_CONFIGURATION_TYPES=Release \
+            -D TDESKTOP_API_ID=2040 \
+            -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627 \
+            -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON \
+            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
+
+      - name: Package binary
+        run: |
+          ls -lh out/Release
+          BIN=""
+          if [ -f out/Release/AyuGram ]; then
+            BIN="out/Release/AyuGram"
+          elif [ -f out/Release/Telegram ]; then
+            BIN="out/Release/Telegram"
+          else
+            echo "Built binary not found in out/Release!"
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$BIN" dist/AyuGram
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -v "$PWD:/usr/src/tdesktop" \
+            "${{ needs.docker-env.outputs.image_tag }}" \
+            strip --strip-all /usr/src/tdesktop/dist/AyuGram || strip --strip-all dist/AyuGram || true
+          chmod +x dist/AyuGram
+          ls -lh dist/AyuGram
+          VER=$(awk '/^AppVersionStr / {print $2}' Telegram/build/version)
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          tar -cJf "dist/AyuGram-linux-x64-${VER}-${SHORT_SHA}.tar.xz" -C dist AyuGram
+          ls -lh dist/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: AyuGram-linux-x64
+          path: dist/AyuGram-linux-x64-*.tar.xz
+          retention-days: 30
