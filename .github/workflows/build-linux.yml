@@ -50,7 +50,7 @@ jobs:
         if: steps.check.outputs.exists != 'true'
         uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6
         with:
-          tool-cache: true
+          preinstalled-runtimes: true
 
       - name: Install jinja2
         if: steps.check.outputs.exists != 'true'
@@ -62,10 +62,39 @@ jobs:
         if: steps.check.outputs.exists != 'true'
         run: |
           cd Telegram/build/docker/centos_env
-          DEBUG= LTO= /usr/bin/python3 gen_dockerfile.py | DOCKER_BUILDKIT=1 docker build \
+          DEBUG= LTO= /usr/bin/python3 gen_dockerfile.py > Dockerfile.rendered
+          # Work around yanked serde =1.0.229 pinned in wallet-engine/Cargo.toml:
+          # seed Cargo.lock from wallet-engine and write path deps directly instead of `cargo add`.
+          /usr/bin/python3 - <<'PY'
+          p = "Dockerfile.rendered"
+          s = open(p).read()
+          old = "\n".join([
+              "cargo add --path ../tlottie --features c-api",
+              "cargo add --path ../wallet-engine",
+              "cargo add --path ../tinyasr --features c-api",
+              "cargo add --path ../tinylid --features c-api",
+              "cargo add --path ../tmath/ffi",
+              "cargo add --path ../tmarkdown/ffi",
+          ])
+          new = (
+              "cp ../wallet-engine/Cargo.lock .\n"
+              "printf '"
+              'tlottie = { path = "../tlottie", features = ["c-api"] }\\n'
+              'wallet-engine = { path = "../wallet-engine" }\\n'
+              'tinyasr = { path = "../tinyasr", features = ["c-api"] }\\n'
+              'tinylid = { path = "../tinylid", features = ["c-api"] }\\n'
+              'tmath-c = { path = "../tmath/ffi" }\\n'
+              'tmarkdown-c = { path = "../tmarkdown/ffi" }\\n'
+              "' >> Cargo.toml"
+          )
+          assert old in s, "Expected cargo add block not found in Dockerfile"
+          open(p, "w").write(s.replace(old, new, 1))
+          PY
+          DOCKER_BUILDKIT=1 docker build \
+            -f Dockerfile.rendered \
             -t "${{ steps.meta.outputs.image_tag }}" \
             -t "${{ steps.meta.outputs.latest_tag }}" \
-            -
+            .
           docker push "${{ steps.meta.outputs.image_tag }}"
           docker push "${{ steps.meta.outputs.latest_tag }}"
 
@@ -80,7 +109,7 @@ jobs:
       - name: Free up disk space
         uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6
         with:
-          tool-cache: true
+          preinstalled-runtimes: true
 
       - name: Checkout repository with submodules
         uses: actions/checkout@v7
