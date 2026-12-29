@@ -1,0 +1,80 @@
+name: Publish Release from Artifact
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Workflow run ID with AyuGram-linux-x64 artifact'
+        required: true
+        type: string
+      tag:
+        description: 'Release tag'
+        required: true
+        type: string
+        default: 'v7.5.1-dev'
+      title:
+        description: 'Release title'
+        required: true
+        type: string
+        default: 'AyuGram Desktop 7.5.1 (Linux x64)'
+      prerelease:
+        description: 'Mark release as prerelease'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Download artifact from build run
+        run: |
+          mkdir -p release-assets
+          gh run download "${{ inputs.run_id }}" \
+            --repo "${{ github.repository }}" \
+            --name AyuGram-linux-x64 \
+            --dir release-assets
+          ls -lh release-assets/
+
+      - name: Generate checksums and publish release
+        run: |
+          RUN_JSON=$(gh api "repos/${{ github.repository }}/actions/runs/${{ inputs.run_id }}")
+          HEAD_SHA=$(echo "$RUN_JSON" | jq -r '.head_sha')
+          RUN_URL=$(echo "$RUN_JSON" | jq -r '.html_url')
+
+          (cd release-assets && sha256sum AyuGram-*.tar.xz > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+          cat > notes.md <<EOF
+          Unofficial Linux x64 Release build of [AyuGram/AyuGramDesktop](https://github.com/AyuGram/AyuGramDesktop) (tdesktop \`7.5.1\`, upstream commit [\`b4ae06c3\`](https://github.com/AyuGram/AyuGramDesktop/commit/b4ae06c3e4b9831027c863e5dbb0a70fe8b66404)).
+
+          - **Build run:** ${RUN_URL}
+          - **Source commit:** \`${HEAD_SHA}\`
+          - Built inside Rocky Linux 8 \`centos_env\` container with official Telegram Desktop API keys (\`2040\`), \`DESKTOP_APP_DISABLE_AUTOUPDATE=ON\`, \`DESKTOP_APP_DISABLE_CRASH_REPORTS=ON\`.
+
+          ### SHA256
+          \`\`\`
+          $(cat release-assets/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          PRERELEASE_FLAG=""
+          if [ "${{ inputs.prerelease }}" = "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          gh release create "${{ inputs.tag }}" \
+            release-assets/AyuGram-*.tar.xz \
+            release-assets/SHA256SUMS.txt \
+            --repo "${{ github.repository }}" \
+            --target "$HEAD_SHA" \
+            --title "${{ inputs.title }}" \
+            --notes-file notes.md \
+            $PRERELEASE_FLAG
